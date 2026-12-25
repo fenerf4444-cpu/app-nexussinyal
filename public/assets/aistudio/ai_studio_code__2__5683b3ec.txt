@@ -1,0 +1,834 @@
+# NEXUS QE — Grafik Veri Pipeline'ı, İndikatörler, Mum Formasyonları, Canvas Primitive ve Al/Sat/Tepe/Dip Sinyal Motoru Tam Teknik Spesifikasyonu (.md)
+
+Bu doküman; yüksek frekanslı kripto vadeli işlem (Futures) grafik çalışma alanının **aldığı veriyi**, **veri normalizasyonunu**, **`lightweight-charts` v4 görsel konfigürasyonunu**, **fiyat grafiği üzerindeki 23+ indikatör katmanını**, **100+ mum formasyonu & otomatik geometri motorunu (Canvas2D Primitive)** ve **hem fiyat grafiğinde hem de 24 alt indikatör panelinde `%XX` güven puanlı `AL / SAT / TEPE / DİP` noktalarını** eksiksiz TypeScript kodlarıyla tanımlar.
+
+---
+
+## 1. Grafiğin Aldığı Veri Yapısı, REST/WS Akışı ve Normalizasyon
+
+### 1.1 Temel Veri Modelleri (`Candle`, `Timeframe`, `OrderBookDepthSnapshot`)
+
+Grafik katmanı ham borsa verisini doğrudan tüketmez; önce tüm fiyat, hacim, taker akışı ve kapanış bayrağı tek bir `Candle` şemasına dönüştürülür.
+
+```ts
+export type Timeframe = '1m' | '5m' | '15m' | '30m' | '1h' | '4h' | '1d' | '1w';
+
+export interface Candle {
+  time: number;               // Unix timestamp (SANİYE cinsinden, kesinlikle artan)
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;             // Base volume
+  quoteVolume?: number;       // Quote USDT hacmi
+  takerBuyBaseVolume?: number;// Gerçek Taker Buy hacmi (CVD ve Akıllı Para için)
+  hasRealTakerFlow?: boolean; // Binance klines/ws için true, Bybit/OKX yedekleri için false
+  isClosed?: boolean;         // CRITICAL: Anti-repaint kilidi (yalnızca kapanan mumlar sinyal üretir)
+}
+
+export interface OrderBookDepthSnapshot {
+  symbol: string;
+  bidAskImbalance: number;    // [-1, +1] yakınlık ağırlıklı + ham L2 dengesizliği
+  imbalanceScore: number;     // [-100, +100] hız ve yoğunluk değişimi dahil
+  spreadBps: number;
+  imbalanceDelta: number;
+  bidDensityChangePct: number;
+  askDensityChangePct: number;
+  bidWallPrice?: number;
+  askWallPrice?: number;
+  bidWalls: { price: number; qty: number; usdValue: number; strength: number; side: 'BID' }[];
+  askWalls: { price: number; qty: number; usdValue: number; strength: number; side: 'ASK' }[];
+  heatmapLevels: { price: number; usdValue: number; intensity: number; side: 'BID' | 'ASK' }[];
+  sequenceId?: number;
+  sequenceHealthy?: boolean;
+  updatedAt: number;
+}
+```
+
+### 1.2 Çok Kaynaklı Mum Verisi Çekme ve Kapanış Doğrulaması (`validateAndNormalizeCandles` & `fetchFuturesKlines`)
+
+Veri **Binance Futures** (`fapi`, `fapi1`, `fapi2`, `fapi3`) üzerinden alınır; hata durumunda sırayla **Bybit v5 Linear** ve **OKX Swap** fallback kaynaklarına geçer.
+
+```ts
+export function getIntervalSeconds(tf: Timeframe): number {
+  switch (tf) {
+    case '1m': return 60;
+    case '5m': return 300;
+    case '15m': return 900;
+    case '30m': return 1800;
+    case '1h': return 3600;
+    case '4h': return 14400;
+    case '1d': return 86400;
+    case '1w': return 604800;
+  }
+}
+
+export function validateAndNormalizeCandles(rawCandles: Candle[], tf: Timeframe): Candle[] {
+  const intervalSec = getIntervalSeconds(tf);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const map = new Map<number, Candle>();
+
+  for (const c of rawCandles) {
+    if (
+      !Number.isFinite(c.time) ||
+      !Number.isFinite(c.open) ||
+      !Number.isFinite(c.high) ||
+      !Number.isFinite(c.low) ||
+      !Number.isFinite(c.close) ||
+      !Number.isFinite(c.volume) ||
+      c.open <= 0 ||
+      c.close <= 0
+    ) {
+      continue;
+    }
+    const isClosed = c.time + intervalSec <= nowSec;
+    map.set(c.time, { ...c, isClosed });
+  }
+
+  return Array.from(map.values()).sort((a, b) => a.time - b.time);
+}
+
+export async function fetchFuturesKlines(
+  symbol: string,
+  tf: Timeframe,
+  limit = 500,
+  endTimeMs?: number
+): Promise<{ candles: Candle[]; source: string }> {
+  const endParam = endTimeMs ? `&endTime=${endTimeMs}` : '';
+  const binanceHosts = ['fapi.binance.com', 'fapi1.binance.com', 'fapi2.binance.com', 'fapi3.binance.com'];
+
+  for (let i = 0; i < binanceHosts.length; i++) {
+    try {
+      const url = `https://${binanceHosts[i]}/fapi/v1/klines?symbol=${symbol}&interval=${tf}&limit=${limit}${endParam}`;
+      const { data } = await resilientFetchJson(url, 10000, `Binance-${i}`);
+      if (!Array.isArray(data) || data.length === 0) continue;
+      const parsed: Candle[] = data.map((row: unknown[]) => {
+        const takerBuy = Number(row[9]);
+        return {
+          time: Math.floor(Number(row[0]) / 1000),
+          open: Number(row[1]),
+          high: Number(row[2]),
+          low: Number(row[3]),
+          close: Number(row[4]),
+          volume: Number(row[5]),
+          quoteVolume: Number(row[7]),
+          takerBuyBaseVolume: Number.isFinite(takerBuy) ? takerBuy : undefined,
+          hasRealTakerFlow: Number.isFinite(takerBuy),
+          isClosed: true,
+        };
+      });
+      return { candles: validateAndNormalizeCandles(parsed, tf), source: i === 0 ? 'Binance Futures' : `Binance Alt-${i}` };
+    } catch { /* next mirror */ }
+  }
+  // Fallback 1: Bybit v5 linear & Fallback 2: OKX swap...
+  throw new Error(`${symbol} (${tf}) mum verisi alınamadı`);
+}
+```
+
+### 1.3 Canlı WebSocket Akışı (`@kline`, `@depth20@500ms`, `@forceOrder`) + L2 Sıra Doğrulama
+
+WebSocket bağlantısı 3 kanalı dinler:
+1. `{sym}@kline_{tf}`: Anlık mum OHLCV ve gerçek `k.V` (taker buy) akışı.
+2. `{sym}@depth20@500ms`: L2 emir defteri (sıra numarası atlanırsa otomatik REST `/fapi/v1/depth?limit=50` resync).
+3. `{sym}@forceOrder`: Zorunlu likidasyon akışı.
+4. **Intra-Bar Throttle (`120ms`)**: Açık mumdaki (`!isClosed`) tikler en fazla `120ms` arayla UI state'e yansıtılır; mum kapandığında (`isClosed = true`) gecikmesiz işlenir ve `5s` REST fallback polling yedek sağlar.
+
+```ts
+export function subscribeLiveKlineStream(symbol: string, tf: Timeframe, cb: LiveWsCallbacks): () => void {
+  const symLow = symbol.toLowerCase();
+  const streams = `${symLow}@kline_${tf}/${symLow}@depth20@500ms/${symLow}@forceOrder`;
+  const ws = new WebSocket(`wss://fstream.binance.com/stream?streams=${streams}`);
+  const validator = new DepthSequenceValidator(15_000);
+
+  ws.onmessage = (ev) => {
+    const msg = JSON.parse(ev.data);
+    const streamName: string = msg?.stream || '';
+    if (streamName.includes('@kline_')) {
+      const k = msg?.data?.k;
+      if (!k) return;
+      const takerBuy = Number(k.V);
+      cb.onCandle(symbol, tf, {
+        time: Math.floor(Number(k.t) / 1000),
+        open: Number(k.o),
+        high: Number(k.h),
+        low: Number(k.l),
+        close: Number(k.c),
+        volume: Number(k.v),
+        quoteVolume: Number(k.q),
+        takerBuyBaseVolume: Number.isFinite(takerBuy) ? takerBuy : undefined,
+        hasRealTakerFlow: Number.isFinite(takerBuy),
+        isClosed: Boolean(k.x),
+      });
+    } else if (streamName.includes('@depth') && cb.onDepth) {
+      const d = msg?.data;
+      const seqCheck = validator.validateUpdate({ u: d?.u, U: d?.U, pu: d?.pu, lastUpdateId: d?.lastUpdateId });
+      if (!seqCheck.valid) return; // gap varsa REST /depth resync tetikle
+      cb.onDepth(symbol, processOrderBookDepth(symbol, d.b || d.bids, d.a || d.asks));
+    } else if (streamName.includes('@forceOrder') && cb.onLiquidation) {
+      const o = msg?.data?.o;
+      if (o) cb.onLiquidation(o.s || symbol, o.S === 'BUY' ? 'BUY' : 'SELL', Number(o.p) * Number(o.q));
+    }
+  };
+  return () => ws.close();
+}
+```
+
+### 1.4 Grafiğe Girmeden Önce Sıkı Sanitizasyon (`safeCandles` & `SeriesSanitizers`)
+
+`lightweight-charts` içinde `null`, `NaN` veya geriye giden timestamp `Error: Value is null` hatasına yol açtığı için her veri dizisi aşağıdaki filtrelerden geçer:
+
+```ts
+const safeCandles = useMemo(() => {
+  const out: Candle[] = [];
+  let lastTime = -Infinity;
+  for (const c of candles) {
+    if (
+      Number.isFinite(c.time) &&
+      c.time > lastTime &&
+      Number.isFinite(c.open) &&
+      Number.isFinite(c.high) &&
+      Number.isFinite(c.low) &&
+      Number.isFinite(c.close) &&
+      Number.isFinite(c.volume)
+    ) {
+      out.push(c);
+      lastTime = c.time;
+    }
+  }
+  return out;
+}, [candles]);
+
+const sanitizeLineData = (pts: { time: Time; value?: number }[]) => {
+  const out: ({ time: Time; value: number } | { time: Time })[] = [];
+  let lastT = -Infinity;
+  for (const p of pts) {
+    const t = Number(p.time);
+    if (!Number.isFinite(t) || t <= lastT) continue;
+    lastT = t;
+    if (typeof p.value === 'number' && Number.isFinite(p.value)) {
+      out.push({ time: p.time, value: p.value });
+    } else {
+      out.push({ time: p.time }); // Whitespace gap (NaN değil!)
+    }
+  }
+  return out;
+};
+
+const sanitizeMarkers = (markers: SeriesMarker<Time>[]) =>
+  markers
+    .filter((m) => Number.isFinite(Number(m.time)))
+    .sort((a, b) => Number(a.time) - Number(b.time));
+```
+
+---
+
+## 2. Grafik Görünümü, `lightweight-charts` Ayarları, O(1) Tick Fast-Path ve Etkileşim
+
+### 2.1 Grafik Tema ve Ölçek Konfigürasyonu (`buildChartOptions`)
+
+- **Arka Plan**: Koyu tema `#0b101b`, Açık tema `#ffffff`.
+- **Izgara**: Koyu `rgba(148,163,184,0.06)`, Açık `#f1f5f9`.
+- **Yazı Tipi**: `JetBrains Mono, monospace`, `11px`.
+- **Sağ Fiyat Ekseni**: `minimumWidth: 68` (tüm panellerde sol/sağ dikey hizalama sabit kalır).
+- **Mum Serisi Margin**: `scaleMargins: { top: 0.08, bottom: 0.16 }` (alt hacim histogramı için altta `%16` boşluk).
+- **Hacim Overlay Margin**: `priceScaleId: ''`, `scaleMargins: { top: 0.85, bottom: 0 }`.
+- **Varsayılan Yakınlaştırma**: Yeni sembol/zaman diliminde son **~120 mum** görünür: `{ from: Math.max(0, totalBars - 120), to: totalBars + 4 }`.
+
+```ts
+function buildChartOptions(width: number, height: number, isDark: boolean, showTimeAxis: boolean) {
+  return {
+    width,
+    height,
+    layout: {
+      background: { type: ColorType.Solid, color: isDark ? '#0b101b' : '#ffffff' },
+      textColor: isDark ? '#94a3b8' : '#475569',
+      fontFamily: 'JetBrains Mono, monospace',
+      fontSize: 11,
+    },
+    grid: {
+      vertLines: { color: isDark ? 'rgba(148,163,184,0.06)' : '#f1f5f9' },
+      horzLines: { color: isDark ? 'rgba(148,163,184,0.06)' : '#f1f5f9' },
+    },
+    crosshair: { mode: CrosshairMode.Normal },
+    rightPriceScale: {
+      borderColor: isDark ? 'rgba(148,163,184,0.14)' : '#e2e8f0',
+      minimumWidth: 68,
+    },
+    timeScale: {
+      visible: showTimeAxis,
+      timeVisible: true,
+      secondsVisible: false,
+      borderColor: isDark ? 'rgba(148,163,184,0.14)' : '#e2e8f0',
+      rightOffset: 6,
+    },
+    handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: false },
+    handleScale: { mouseWheel: true, pinch: true, axisPressedMouseMove: { time: true, price: true } },
+  };
+}
+```
+
+### 2.2 Çift Yönlü Senkronizasyon, Lazy History ve O(1) Canlı Tick Güncellemesi
+
+1. **Çift Yönlü TimeScale & Crosshair Sync**: Ana grafik, Alt Panel 1 ve Alt Panel 2 arasında `syncLockRef` re-entry kilidi ile `setVisibleLogicalRange` ve `setCrosshairPosition` anlık senkronize edilir.
+2. **Sınırsız Geçmiş Yükleme (`range.from < 12`)**: Kullanıcı sola kaydırdığında otomatik olarak `onLoadMoreHistory()` tetiklenir ve önceki mumlar `endTimeMs` ile çekilip birleştirilir.
+3. **Mobil Sağ Eksen Dikey Yakınlaştırma**: Sağ eksen (`rect.right - 74`) dokunmatik başlangıcında geçici olarak `vertTouchDrag: true` açılır, bırakıldığında kapanır.
+4. **O(1) Intra-Bar Fast Path**: Sadece son açık mumun fiyatı/hacmi değiştiyse (yeni kapanış veya katman değişikliği yoksa), 1000+ mumu ve tüm indikatörleri yeniden `setData` yapmak yerine sadece `mainSeries.candle.update(...)` ve `mainSeries.volume.update(...)` çağrılır.
+
+```ts
+// O(1) intra-bar fast path (Effect 2 içinde)
+if (
+  lastFullRenderRef.current === renderStructKey &&
+  lastC &&
+  Number.isFinite(lastC.time) &&
+  lastC.time === lastRenderedCandleTimeRef.current &&
+  safeCandles[0]?.time === lastRenderedFirstTimeRef.current
+) {
+  const stopVal = computedOverlays.ut.stop[n - 1];
+  const useUtColor = !isCleanChart && overlays.utBot && Number.isFinite(stopVal);
+  const isUtBull = useUtColor && lastC.close > stopVal;
+  mainSeries.candle.update(
+    useUtColor
+      ? {
+          time: lastC.time as Time,
+          open: lastC.open, high: lastC.high, low: lastC.low, close: lastC.close,
+          color: isUtBull ? '#10b981' : '#f43f5e',
+          borderColor: isUtBull ? '#10b981' : '#f43f5e',
+          wickColor: isUtBull ? '#34d399' : '#fb7185',
+        }
+      : { time: lastC.time as Time, open: lastC.open, high: lastC.high, low: lastC.low, close: lastC.close }
+  );
+  if (!isCleanChart) {
+    mainSeries.volume.update({
+      time: lastC.time as Time,
+      value: Number.isFinite(lastC.volume) ? lastC.volume : 0,
+      color: lastC.close >= lastC.open ? 'rgba(16,185,129,0.13)' : 'rgba(148,163,184,0.13)',
+    });
+  }
+  return;
+}
+```
+
+---
+
+## 3. Fiyat Grafiği Üzerindeki İndikatörler (COMBO / STRUCTURE / TREND — 23 Katman)
+
+Katmanlar paneli üç ana grupta organize edilir ve **bitmask cache (`activeMask`)** ile sadece açık olan katmanlar hesaplanır:
+
+| Grup | Katman Adı | Çizim Tipi | Renk & Parametre Özeti |
+| :--- | :--- | :--- | :--- |
+| **COMBO** | `NQ-Ichimoku-Fusion` | Kumo + Kijun + Marker | Tenkan 9, Kijun 26, SpanB 52 + LazyBear Squeeze + QQE Mod + FlowPulse + Makro/HTF |
+| **COMBO** | `NQ-UT Fusion X` | Çizgi + Marker | Fast/Slow Adaptif ATR Stop (`#10b981` / `#f43f5e`) + Chandelier Exit (`#f59e0b` kesik) |
+| **COMBO** | `NQ-KernelFusion PRO` | 5 Katmanlı Zarf + Marker | Nedensel Rational Quadratic Kernel + KAMA (`#38bdf8`) + Q90 (`#f59e0b`/`#2dd4bf`) + Q97 (`#f43f5e`/`#10b981`) |
+| **COMBO** | `Kombinasyon Sinyal` | Fiyat Marker (`AL/SAT/TEPE/DİP`) | Çoklu indikatör konsensüsü + öncelik & çakışma filtresi |
+| **COMBO** | `İşlem Planı (SL/TP)` | PriceLine | SL (`#ef4444` kesik), TP1 (`#10b981` kesik), TP2 (`#059669` noktalı) |
+| **STRUCTURE** | `NQ-Structure Atlas` | PriceLine + AVWAP + Marker | Nedensel Pivot S/R, 120-bar VP (POC/VAH/VAL), Pivot AVWAP (`#38bdf8`), Sweep, BOS/CHoCH |
+| **STRUCTURE** | `NQ-Compression Corridor` | 3 Çizgi + Marker | Donchian High/Mid/Low + BB-inside-KC sıkışma yüzdeliği + `KIRILIM↑/↓` & `TUZAK` |
+| **STRUCTURE** | `Formasyon Çizimi` | Canvas2D Primitive (`PatternOverlay`) | 100+ bar Makro, Klasik ve Fiyat Aksiyonu formasyon poligon/kutu/kanal çizimi |
+| **STRUCTURE** | `Destek/Direnç & Hafıza` | Canvas2D Bant + PriceLine | `D1` (`#10b981`) / `R1` (`#f43f5e`) + yatay yarı saydam S/R bölgeleri |
+| **STRUCTURE** | `Order Block / FVG` | PriceLine | En yakın 3 SMC bölgesi: `OB+`, `OB-`, `FVG+`, `FVG-`, `BRK` |
+| **STRUCTURE** | `Oto Trend Çizgileri` | Canvas2D Primitive | Çok ölçekli fitil pivot regresyonu (`AUTO_RES_TREND`, `AUTO_SUP_TREND`) |
+| **STRUCTURE** | `AutoFib (Golden Pocket)` | Canvas2D Primitive | `0 / 0.382 / 0.5 / 0.618-0.65 Golden Pocket / 0.786 / 1.0 / 1.272 / 1.618` |
+| **TREND** | `UT Bot` | Çizgi + Mum Renklendirme | Adaptif ATR (`keyValue=1.45, atrPeriod=10, chop<=60.5`) + mumları trende göre boyar |
+| **TREND** | `Supertrend` | Çift Çizgi | Winsorize ATR(10), mult 3, `%6 ATR` histerezis (`#10b981` / `#f43f5e`) |
+| **TREND** | `NQ-VectorTrend` | 3 Çizgi | KAMA eğimi + 6-özellik medyan + Pullback koridoru (`#a855f7` mor kanal) |
+| **TREND** | `Ichimoku Kumo` | Canvas2D Bulut + SpanA/B | SpanA (`rgba(16,185,129,0.28)`), SpanB (`rgba(244,63,94,0.28)`) + 26-bar Kumo gölgesi |
+| **TREND** | `Nadaraya-Watson (NR)` | 3 Çizgi | Nedensel (non-repainting) Gaussian Kernel (`bandwidth=8, mult=2.5, lookback=60`) |
+| **TREND** | `Hull Suite (HMA 55)` | 3 Çizgi | `HMA(55)` yön çizgisi (`#10b981`/`#f43f5e`) + `SHULL` (`rgba(148,163,184,0.42)`) |
+| **TREND** | `SSL Hybrid` | 3 Çizgi | Baseline (`#38bdf8`) + `sslUp` / `sslDown` |
+| **TREND** | `EMA Seti (9/21/50/200)` | 4 Çizgi | EMA9 `#38bdf8`, EMA21 `#f59e0b`, EMA50 `#a855f7`, EMA200 `#cbd5e1` |
+| **TREND** | `Oto Swing AVWAP` | 2 Çizgi | Son Swing High & Swing Low çıpalı hacim ağırlıklı ortalama (`avwapHigh`, `avwapLow`) |
+| **TREND** | `VWAP` | 1 Çizgi | Kayan pencere (`96 bar`) Tipik Fiyat VWAP (`rgba(234,179,8,0.55)`) |
+| **TREND** | `Keltner + McGinley` | 4 Çizgi | Keltner(20, 1.5) + McGinley Dinamik Ortalaması (`#a855f7`) |
+| **TREND** | `Bollinger (20, 2)` | 2 Çizgi | Üst/Alt BB (`rgba(99,102,241,0.38)`) |
+
+### 3.1 Çekirdek Overlay Algoritmaları (Nedensel, Zero-Lookahead)
+
+#### A) Non-Repainting Nadaraya-Watson, Winsorize Supertrend ve Adaptif UT Bot (`indicators.ts`)
+
+```ts
+export function calcSupertrend(high: Float64Array, low: Float64Array, close: Float64Array, period = 10, multiplier = 3) {
+  const n = close.length;
+  const atrRaw = calcATR(high, low, close, period);
+  const atrBase = calcEMA(atrRaw, Math.max(period * 2, 20));
+  const line = new Float64Array(n), direction = new Int8Array(n), flip = new Int8Array(n);
+  const upper = new Float64Array(n), lower = new Float64Array(n);
+
+  for (let i = 0; i < n; i++) {
+    const base = atrBase[i] > 1e-12 ? atrBase[i] : atrRaw[i];
+    const stabilizedAtr = Math.min(atrRaw[i], base * 1.65) * 0.75 + base * 0.25; // Fitil spike winsorizasyonu
+    const hl2 = (high[i] + low[i]) * 0.5;
+    const rawUpper = hl2 + multiplier * stabilizedAtr;
+    const rawLower = hl2 - multiplier * stabilizedAtr;
+    if (i === 0) { upper[i] = rawUpper; lower[i] = rawLower; direction[i] = 1; line[i] = lower[i]; continue; }
+
+    lower[i] = rawLower > lower[i - 1] || close[i - 1] < lower[i - 1] ? rawLower : lower[i - 1];
+    upper[i] = rawUpper < upper[i - 1] || close[i - 1] > upper[i - 1] ? rawUpper : upper[i - 1];
+
+    const buffer = stabilizedAtr * 0.06; // Whipsaw önleyici histerezis
+    if (direction[i - 1] === 1) {
+      if (close[i] < lower[i] - buffer) { direction[i] = -1; line[i] = upper[i]; flip[i] = -1; }
+      else { direction[i] = 1; line[i] = lower[i]; }
+    } else {
+      if (close[i] > upper[i] + buffer) { direction[i] = 1; line[i] = lower[i]; flip[i] = 1; }
+      else { direction[i] = -1; line[i] = upper[i]; }
+    }
+  }
+  return { line, direction, flip };
+}
+
+export function calcUTBot(high: Float64Array, low: Float64Array, close: Float64Array, keyValue = 1.45, atrPeriod = 10, smoothPeriod = 2) {
+  const n = close.length;
+  const atr = calcATR(high, low, close, atrPeriod);
+  const atrLong = calcEMA(atr, Math.max(atrPeriod * 3, 24));
+  const chop = calcChoppiness(high, low, close, 14);
+  const src = smoothPeriod <= 1 ? close : calcEMA(close, smoothPeriod);
+  const stop = new Float64Array(n), direction = new Int8Array(n), signal = new Int8Array(n);
+  stop[0] = src[0]; direction[0] = 1;
+  let lastSignalIdx = -999;
+
+  for (let i = 1; i < n; i++) {
+    const ratio = atrLong[i] > 1e-12 ? atr[i] / atrLong[i] : 1;
+    const nLoss = keyValue * Math.max(0.88, Math.min(1.26, ratio)) * atr[i];
+    const prevStop = stop[i - 1], prevSrc = src[i - 1], curSrc = src[i];
+    if (curSrc > prevStop && prevSrc > prevStop) { stop[i] = Math.max(prevStop, curSrc - nLoss); direction[i] = 1; }
+    else if (curSrc < prevStop && prevSrc < prevStop) { stop[i] = Math.min(prevStop, curSrc + nLoss); direction[i] = -1; }
+    else if (curSrc > prevStop) { stop[i] = curSrc - nLoss; direction[i] = 1; }
+    else { stop[i] = curSrc + nLoss; direction[i] = -1; }
+
+    const closePos = (close[i] - low[i]) / Math.max(high[i] - low[i], atr[i] * 0.2);
+    if (i - lastSignalIdx >= 3 && chop[i] <= 60.5) {
+      if (direction[i - 1] === -1 && direction[i] === 1 && close[i] > stop[i] && closePos >= 0.42) {
+        signal[i] = 1; lastSignalIdx = i;
+      } else if (direction[i - 1] === 1 && direction[i] === -1 && close[i] < stop[i] && closePos <= 0.58) {
+        signal[i] = -1; lastSignalIdx = i;
+      }
+    }
+  }
+  return { stop, direction, signal };
+}
+
+export function calcNonRepaintingNW(high: Float64Array, low: Float64Array, close: Float64Array, bandwidth = 8.0, atrMult = 2.5, lookback = 60) {
+  const n = close.length, mid = new Float64Array(n), upper = new Float64Array(n), lower = new Float64Array(n);
+  const atr = calcATR(high, low, close, 14);
+  for (let i = 0; i < n; i++) {
+    let num = 0, den = 0;
+    for (let j = Math.max(0, i - lookback + 1); j <= i; j++) {
+      const w = Math.exp(-((i - j) * (i - j)) / (2 * bandwidth * bandwidth));
+      num += close[j] * w; den += w;
+    }
+    mid[i] = den > 0 ? num / den : close[i];
+    upper[i] = mid[i] + atr[i] * atrMult;
+    lower[i] = mid[i] - atr[i] * atrMult;
+  }
+  return { mid, upper, lower };
+}
+```
+
+#### B) `NQ-KernelFusion PRO`, `NQ-UT Fusion X` ve `NQ-VectorTrend` (`nqOverlays.ts`)
+
+1. **`NQ-KernelFusion PRO`**:
+   - Nedensel Rational Quadratic Kernel (`h=12, alpha=2.5`) ve Kaufman Adaptive MA (`KAMA 14`) birleşimi: `base = 0.65 * rq + 0.35 * kama`.
+   - Kayan 120 barlık mutlak artıklardan (`|close - base|`) **Q90** ve **Q97** zarfları üretilir.
+   - Rejeksiyon & mean-reversion girişi: Fiyat Q90/Q97 dışından içeri dönüp kapanış konumu uyumluysa `KF DİP` (`BULL`) veya `KF TEPE` (`BEAR`) sinyali basılır.
+2. **`NQ-UT Fusion X`**:
+   - İki katmanlı ATR trailing stop: `Slow (a=2.5, period=20)` ana trend yönünü tutar, `Fast (a=1.15, period=10)` pullback dönüşlerini yakalar; `Chandelier Exit (22, 3.0)` stop çizgisi (`#f59e0b`) eklenir.
+   - `UTX AL` / `UTX SAT` onayı: Fast yönü Slow yönüyle hizalanıp momentum destekliyorsa tetiklenir.
+3. **`NQ-VectorTrend`**:
+   - 6 normalleştirilmiş özelliğin (KAMA eğimi, EMA21-50 farkı, Supertrend, Hull farkı, Kijun mesafesi, Lorentzian/ADX rejimi) medyanını `vectorScore [-1, +1]` olarak çıkarır; `pullbackMid ± atr * 0.85` koridorunu çizer.
+
+#### C) `NQ-Ichimoku-Fusion` (Early-Warn + Kumo + TTM Squeeze + QQE Mod + FlowPulse)
+
+- Klasik Ichimoku'daki yatay/testere gürültüsünü önlemek için:
+  - **5 Ayrı Erken Uyarı / Giriş Çapası**: TK Çapraz + Kumo kırılımı + Squeeze momentum (`4 renkli` ivme) + QQE Mod sıfır çizgisi + Taker FlowPulse.
+  - **Kısıt**: Yalnızca `isClosed === true` mumlarda sinyal üretir, soğuma aralığı (`cooldown`) uygulayarak art arda zıt/tekrar gürültüyü engeller (`ENTRY_LONG`, `ENTRY_SHORT`, `EXIT_LONG`, `EXIT_SHORT`).
+
+---
+
+## 4. Otomatik Geometri, 100+ Mum Formasyonları ve Canvas2D Primitive Çizimi
+
+### 4.1 Otomatik Geometri & Formasyon Tespit Motoru (`src/engine/chartGeometry.ts`)
+
+Yalnızca `closedGeoCandles` (kapanan mum imzası) değiştiğinde çalışır; intra-bar tiklerde yeniden hesaplanmaz.
+
+1. **Çok Ölçekli Pivot Çıkarımı**:
+   - **Major Pivotlar**: `radius = 4` (yapısal tepeler/dipler).
+   - **Mikro Pivotlar**: `radius = 2` (kısa vadeli kırılım/tuzak tepeleri).
+2. **Trend Çizgileri (`TrendLineGeo`)**:
+   - Son majör direnç tepelerinden ve destek diplerinden `AUTO_RES_TREND` (kırmızı) ve `AUTO_SUP_TREND` (yeşil) eğim çizgileri oturtulur ve sağ kenara projekte edilir.
+3. **Destek / Direnç & Pivot Hafızası (`SRZoneGeo`)**:
+   - Fiyat kümelenmesi (`0.45 ATR` tolerans) + dokunuş sayısı (`touches`) ile yatay bantlar (`top`, `bottom`, `mid`, `strength`) oluşturur.
+4. **Otomatik Fibonacci (`AutoFibGeo`)**:
+   - Son anlamlı Swing High ↔ Swing Low arasında: `0`, `0.236`, `0.382`, `0.5`, **`0.618 - 0.65` (Golden Pocket vurgulu bant)**, `0.786`, `1.0` ve uzatma seviyeleri `1.272`, `1.618`.
+5. **Tespit Edilen Formasyon Aileleri (`MultiCandleFormation`)**:
+   - **Makro Formasyonlar (60–150+ mum)**: `MACRO_CUP_HANDLE` (Makro Çanak & Kulp), `MACRO_ROUNDING_TOP` (Makro Ters Çanak / Dağıtım Kubbesi), `WYCKOFF_ACCUMULATION`, `WYCKOFF_DISTRIBUTION`, `MACRO_TOBO`, `MACRO_OBO`, `MACRO_DOUBLE_BOTTOM`, `MACRO_DOUBLE_TOP`, `MACRO_ASCENDING_TRIANGLE`, `MACRO_DESCENDING_TRIANGLE`, `MACRO_FALLING_WEDGE`, `MACRO_RISING_WEDGE`, `MACRO_BULL_CHANNEL`, `MACRO_BEAR_CHANNEL`, `MACRO_BROADENING`.
+   - **Klasik Formasyonlar (15–105 mum)**: `HEAD_SHOULDERS_OBO`, `INVERSE_HS_TOBO`, `FALLING_WEDGE`, `RISING_WEDGE`, `ASCENDING_TRIANGLE`, `DESCENDING_TRIANGLE`, `SYMMETRICAL_TRIANGLE`, `BROADENING_WEDGE`, `BULL_FLAG`, `BEAR_FLAG`, `CUP_AND_HANDLE`, `DOUBLE_TOP_M`, `DOUBLE_BOTTOM_W`, `TRIPLE_TOP`, `TRIPLE_BOTTOM`, `BULL_CHANNEL`, `BEAR_CHANNEL`, `DIAMOND_REVERSAL`.
+   - **2–3 Mum Fiyat Aksiyonu & Likidite Sweep**: `THREE_WHITE_SOLDIERS`, `THREE_BLACK_CROWS`, `MORNING_STAR`, `EVENING_STAR`, `BULLISH_ENGULFING`, `BEARISH_ENGULFING`, `TWEEZER_BOTTOM`, `TWEEZER_TOP`, `PIERCING_LINE`, `DARK_CLOUD_COVER`, `SPRING_SWEEP`, `UPTHRUST_SWEEP`, `HARAMI`, `INSIDE_BAR_BREAK`.
+   - **Görsel Renk Kuralı**: Boğa/Long formasyonlar **zümrüt yeşil (`#10b981`)**, Ayı/Short formasyonlar **gül/kırmızı (`#f43f5e`)**, Nötr/Sıkışma yapıları **kehribar/mavi (`#f59e0b` / `#38bdf8`)** gösterilir.
+6. **15 Sistemlik TEYİT / ÇELİŞKİ Kanıt Matrisi (`EvidenceItem`)**:
+   - Trend Geometrisi, Yapı Kırılımı (`BOS/CHoCH`), Çok Ölçekli MTF, Mum Formasyonu, Para Hafızası (`Order Block / Liquidity`), Fibonacci, Alt Panel Bağlamı, Makro Rüzgar, TDI Pro (VB), Öncü Motor (`EarlyPulse`), OBV/CVD Akışı, BUB3 Dip/Tepe, ADX & Chop Rejimi, MACD İvmesi ve 5P RSI Diverjansı. Her biri grafik yönüyle uyumluysa **TEYİT (yeşil)**, tersse **ÇELİŞKİ (kırmızı/kehribar)** olarak etiketlenir.
+
+### 4.2 İki Geçişli Canvas2D Primitive (`NexusAutoGeoPrimitive` & `patternOverlay.ts`)
+
+Grafik üzerine eklenen tüm S/R bantları, AutoFib gölgelendirmeleri, Ichimoku Kumo bulutu ve aktif Formasyon çizimleri `candle.attachPrimitive(geoPrimitive)` ile doğrudan WebGL/Canvas katmanına senkronize edilir:
+
+- **Pass 1 (`zOrder: 'bottom'`)**: Mumların arkasında kalır — S/R yatay bantları, Golden Pocket (`0.618-0.65`) ve EXT dolgu alanları, Kumo bulutu (`spanA >= spanB` yeşil / aksi kırmızı dolgu), `renderPatternOverlayBg` (formasyon içi yarı saydam poligon/kutu gölgesi).
+- **Pass 2 (`zOrder: 'normal'`)**: Mumların önünde — Trend çizgileri, AutoFib çizgileri, S/R merkez çizgileri, formasyon sınırları, boyun çizgisi (`neckline`), hedef okları ve **`reserveLabelY`** ile çakışma önleyerek sağ/sol etiket yerleştirme, ayrıca **`hitTestPatternOverlay(x, y)`** ile tıklama/dokunma tespiti.
+
+```ts
+// Canvas2D Formasyon Arka/Ön Çizim ve Çakışmasız Etiket Yerleştirme (patternOverlay.ts & chartPrimitive.ts)
+export function renderPatternOverlayBg(
+  ctx: CanvasRenderingContext2D,
+  geo: MultiCandleFormation,
+  toX: (time: number) => number | null,
+  toY: (price: number) => number | null
+) {
+  const isBull = geo.bias === 'BULL';
+  const fill = isBull ? 'rgba(16,185,129,0.08)' : geo.bias === 'BEAR' ? 'rgba(244,63,94,0.08)' : 'rgba(56,189,248,0.08)';
+  ctx.save();
+  ctx.fillStyle = fill;
+  ctx.beginPath();
+  let started = false;
+  for (const pt of geo.outlinePoints) {
+    const x = toX(pt.time);
+    const y = toY(pt.price);
+    if (x === null || y === null) continue;
+    if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+  }
+  if (started) { ctx.closePath(); ctx.fill(); }
+  ctx.restore();
+}
+
+// Dikey çakışmayı önleyen etiket rezervasyonu (minGap = 15px)
+const reserveLabelY = (desiredY: number, minY: number, maxY: number, usedY: number[], minGap = 15): number => {
+  let y = Math.max(minY, Math.min(maxY, desiredY));
+  for (let step = 0; step < 10; step++) {
+    if (!usedY.some((u) => Math.abs(u - y) < minGap)) { usedY.push(y); return y; }
+    const offset = Math.ceil((step + 1) / 2) * minGap;
+    const cand = step % 2 === 0 ? y - offset : y + offset;
+    if (cand >= minY && cand <= maxY && !usedY.some((u) => Math.abs(u - cand) < minGap)) {
+      usedY.push(cand);
+      return cand;
+    }
+  }
+  usedY.push(y);
+  return y;
+};
+```
+
+---
+
+## 5. Fiyat Grafiği Üzerindeki AL / SAT / TEPE / DİP Noktaları ve Konsensüs Filtresi
+
+Ana mum grafiği üstünde tüm aktif katmanlardan gelen sinyaller **`combinedMarkers`** havuzunda toplanır, **öncelik (`priority`)** ve **çakışma/zıtlaşma önleme mesafe kuralı** ile filtrelenir:
+
+### 5.1 Öncelik Hiyerarşisi
+
+| Öncelik | Kaynak / Etiket | Konum & Şekil | Renk |
+| :--- | :--- | :--- | :--- |
+| `100` | Onaylı `assessment.markers` (`AL`, `SAT`) | `belowBar`/`aboveBar` ok | `#10b981` / `#22c55e` (AL), `#ef4444` / `#f59e0b` (SAT) |
+| `96` | `NQ-Ichimoku-Fusion` (`ENTRY_LONG/SHORT`) | `belowBar`/`aboveBar` ok | `#10b981` / `#f43f5e` |
+| `87 / 83` | Çoklu İndikatör Konsensüsü (`DİP ★`, `DİP`, `TEPE ★`, `TEPE`) | `belowBar`/`aboveBar` daire | `#10b981` (DİP), `#f43f5e` (TEPE) |
+| `82` | `NQ-Ichimoku-Fusion` (`EXIT_LONG/SHORT`) | `aboveBar`/`belowBar` daire | `#38bdf8` |
+| `81` | `Ichimoku Early` (`KUMO ERKEN↑/↓`) | ok | `#22d3ee` / `#fb7185` |
+| `75` | `NQ-UT Fusion X` (`UTX AL/SAT`) | ok | `#10b981` / `#f43f5e` |
+| `74` | Aday sinyaller (`AL %XX`, `SAT %XX`) | ok | `rgba(148,163,184,0.65)` |
+| `68` | `Compression` (`TUZAK`) | daire | `#f59e0b` |
+| `66` | `KernelFusion` (`KF DİP`, `KF TEPE`) | daire | `#14b8a6` / `#f43f5e` |
+| `64 / 58` | `UT Bot` (`UT AL`, `UT SAT`) | ok | `#16a34a` / `#dc2626` |
+| `62` | `FlowPulse` (`AKILLI PARA+`, `DAĞITIM`) | ok | `#38bdf8` / `#fb923c` |
+| `60` | `Impulse` (`BİRİKİM↑/↓`) | ok | `#2dd4bf` / `#fb7185` |
+| `59` | `Compression` (`KIRILIM↑/↓`) | ok | `#10b981` / `#f43f5e` |
+| `55` | `Structure Atlas` (`SWEEP`, `BOS`, `CHoCH`) | ok | `#10b981` / `#f43f5e` / `#f59e0b` |
+
+### 5.2 Nedensel `DİP / TEPE` Konsensüsü ve Çakışma Önleyici Filtre Kodu
+
+```ts
+// 1) Çoklu İndikatör TEPE & DİP Konsensüs Motoru (Yalnızca isClosed mumlar, zero-repaint)
+for (let i = 20; i < safeCandles.length; i++) {
+  const c = safeCandles[i];
+  if (!c?.isClosed) continue;
+  const revPt = revSeries[i], compPt = compSeries[i], kfPt = kfSeries[i], flowPt = flowSeries[i], tdiPt = tdiSeries[i];
+  const wt1 = wtSeries.wt1[i] ?? 0;
+
+  const body = Math.abs(c.close - c.open);
+  const range = Math.max(c.high - c.low, c.close * 0.0008);
+  const lowerWick = Math.min(c.open, c.close) - c.low;
+  const upperWick = c.high - Math.max(c.open, c.close);
+
+  let localMin = c.low, localMax = c.high;
+  for (let j = Math.max(0, i - 12); j <= i; j++) {
+    if (safeCandles[j].low < localMin) localMin = safeCandles[j].low;
+    if (safeCandles[j].high > localMax) localMax = safeCandles[j].high;
+  }
+
+  // DİP oylaması (en az 2 bağımsız onay + fallingKnife koruması)
+  if (revPt?.signal === 'GÜÇLÜ DİP' || compPt?.signal === 'DİP AL' || kfPt?.reentry === 'BULL') {
+    let dipConfirm = 0;
+    if (revPt?.signal === 'GÜÇLÜ DİP') dipConfirm++;
+    if (compPt && (compPt.composite <= -28 || compPt.signal === 'DİP AL')) dipConfirm++;
+    if (wt1 <= -38) dipConfirm++;
+    if (tdiPt && (tdiPt.signal === 'DİP' || tdiPt.rsi <= 36)) dipConfirm++;
+    if (flowPt?.absorptionTag === 'BULL_ABSORB' || (flowPt?.flowScore ?? 0) >= 8) dipConfirm++;
+    if (c.low <= localMin * 1.006 && (c.close >= c.open || lowerWick >= body * 0.85)) dipConfirm++;
+    const fallingKnife = c.close < c.open && body > range * 0.65 && lowerWick < body * 0.3;
+    if (dipConfirm >= 2 && !fallingKnife) {
+      combinedMarkers.push({
+        barIdx: i, priority: dipConfirm >= 4 ? 87 : 83, polarity: 'BULL',
+        time: c.time as Time, position: 'belowBar', color: '#10b981', shape: 'circle',
+        text: dipConfirm >= 4 ? 'DİP ★' : 'DİP',
+      });
+    }
+  }
+
+  // TEPE oylaması (en az 2 bağımsız onay + dikey kırılım koruması)
+  if (revPt?.signal === 'GÜÇLÜ TEPE' || compPt?.signal === 'TEPE SAT' || kfPt?.reentry === 'BEAR') {
+    let tepeConfirm = 0;
+    if (revPt?.signal === 'GÜÇLÜ TEPE') tepeConfirm++;
+    if (compPt && (compPt.composite >= 28 || compPt.signal === 'TEPE SAT')) tepeConfirm++;
+    if (wt1 >= 38) tepeConfirm++;
+    if (tdiPt && (tdiPt.signal === 'TEPE' || tdiPt.rsi >= 64)) tepeConfirm++;
+    if (flowPt?.absorptionTag === 'BEAR_ABSORB' || (flowPt?.flowScore ?? 0) <= -8) tepeConfirm++;
+    if (c.high >= localMax * 0.994 && (c.close <= c.open || upperWick >= body * 0.85)) tepeConfirm++;
+    const verticalBreakout = c.close > c.open && body > range * 0.65 && upperWick < body * 0.3;
+    if (tepeConfirm >= 2 && !verticalBreakout) {
+      combinedMarkers.push({
+        barIdx: i, priority: tepeConfirm >= 4 ? 87 : 83, polarity: 'BEAR',
+        time: c.time as Time, position: 'aboveBar', color: '#f43f5e', shape: 'circle',
+        text: tepeConfirm >= 4 ? 'TEPE ★' : 'TEPE',
+      });
+    }
+  }
+}
+
+// 2) Öncelik & Çakışma Önleyici Uzamsal Filtre
+const byPriority = [...combinedMarkers].sort((a, b) =>
+  b.priority !== a.priority ? b.priority - a.priority : b.barIdx - a.barIdx
+);
+const accepted: typeof combinedMarkers = [];
+for (const cand of byPriority) {
+  const conflicts = accepted.some(
+    (acc) =>
+      Math.abs(cand.barIdx - acc.barIdx) < 5 ||
+      (acc.position === cand.position && Math.abs(cand.barIdx - acc.barIdx) < 10) ||
+      (acc.polarity !== cand.polarity && Math.abs(cand.barIdx - acc.barIdx) < 6)
+  );
+  if (!conflicts) accepted.push(cand);
+}
+accepted.sort((a, b) => Number(a.time) - Number(b.time));
+mainSeries.candle.setMarkers(sanitizeMarkers(accepted));
+```
+
+---
+
+## 6. Alt İndikatör Panelleri (24 Panel), `%XX` Güven Etiketleri ve Al/Sat/Tepe/Dip Kodları
+
+Her iki alt grafik (`subPanel1` ve isteğe bağlı `subPanel2`) ana grafikle aynı X-zaman ekseninde hizalanır. Her panel **kendi iç serilerinin (çizgi + histogram + referans eşikleri)** yanı sıra **doğrudan seri üzerinde `DİP AL %XX`, `TEPE SAT %XX`, `AL %XX`, `SAT %XX` işaretçileri** ve **panel başlığında canlı karar rozeti (`resolveSubPanelLiveVerdict`)** gösterir.
+
+### 6.1 Tüm 24 Alt Panel Listesi & Seri Mimarisi
+
+1. **Klasik Çoklu İndikatör Komboları (`computeClassicComboSuite` — `subPanelProEngine.ts`)**:
+   - `RSI`: `RSI(14)` (`#38bdf8`) + `EMA(9)` (`#f59e0b`) + `RSI Bollinger(20, 1.8)` kesik üst/alt + Nedensel Diverjans + Stoch & MACD teyidi (`70 / 50 / 30` çizgileri).
+   - `STOCHRSI`: `K` (`#38bdf8`) + `D` (`#f59e0b`) + RSI + MACD eğimi + RVOL (`80 / 20`).
+   - `MACD`: 4 renkli ivme Histogramı + `MACD` (`#38bdf8`) + `Signal` (`#f59e0b`) + Sıfır/Sinyal kesişimi + RSI/CMF filtresi.
+   - `OBV_CVD`: `CVD` (`#10b981`) + `EMA(20)` (`#f59e0b`) + `Delta Histogram` + CMF + MFI + Fitil emilimi (`BULL/BEAR ABSORB`).
+   - `WAVETREND`: `WT1` (`#10b981`) + `WT2` (`#ef4444`) + MFI + RSI + MACD teyidi (`+53 / -53`).
+   - `SQUEEZE`: Squeeze Momentum Histogram + Squeeze aktif/patlama + ADX/DI + RVOL (`PATLAMA AL %XX` / `KIRILIM SAT %XX`).
+   - `VOLUME`: Hacim Histogram + `SMA(20)` (`#f59e0b`) + RVOL zirvesi + Taker Oranı + Fitil teyidi.
+   - `MARKET_REGIME`: `ADX` (`#38bdf8`), `DI+` (`#10b981`), `DI-` (`#f43f5e`), `CHOP` (`#f59e0b`, `25 / 61.8`).
+2. **Quant / Osilatör Pro Panelleri**:
+   - `COMPOSITE_REVERSAL`: Bileşik Dönüş Osilatörü (`-100..+100`) + Sinyal Çizgisi + İvme Histogramı (`DİP AL %XX` / `TEPE SAT %XX`).
+   - `QQE_MOD`: QQE Line + BB Üst/Alt daralma bantları + 3 renkli kırılım histogramı (`QQE AL %XX` / `QQE SAT %XX`).
+   - `STC`: Schaff Trend Cycle (`0..100`) + eğim histogramı (`STC AL %XX` / `STC SAT %XX`).
+   - `TDI_PRO`: Traders Dynamic Index — `RSI Price Line`, `Trade Signal Line`, `Market Base Line`, `Volatility Band High/Low` + normal/gizli diverjans (`DİP AL %XX`, `TEPE SAT %XX`, `DİP %XX`, `TEPE %XX`).
+   - `SMART_FLOW`: Akıllı Para Akış skoru + CMF + MFI + CVD Pulse (`BİRİKİM AL %XX` / `DAĞITIM SAT %XX`).
+   - `QUANTUM_TREND`: WT1/WT2 + Squeeze Histogram + Fisher Scaled (`PATLAMA AL %XX`, `DİP AL %XX`, `KIRILIM SAT %XX`).
+   - `EARLY_PULSE`: Öncü İmpuls + Kompozit + Sinyal çizgisi (`DİP %XX`, `ÖN AL %XX`, `TEPE %XX`, `ÖN SAT %XX`).
+   - `NEXUS_POWER` & `BUB3`: BUB3 güç skoru + Inverse Fisher + Delta/MACD (`DİP AL %XX` / `TEPE SAT %XX`).
+3. **NQ-Suite Kurumsal Kantitatif Paneller (`nqSubPanels.ts`)**:
+   - `NQ_REVERSAL_MATRIX`: `BottomScore` (`#10b981`), `TopScore` (`#f43f5e`), `NetBias` histogram (`65 / 82` eşikleri).
+   - `NQ_FLOW_PULSE`: Kaydırmalı 24-bar `FlowScore` + `Imbalance` + `DeltaBase` histogram.
+   - `NQ_MOMENTUM_VECTOR`: 5 osilatör yüzdelik medyanı `M [-100..+100]` + Dinamik `Upper/Lower Band` + `Velocity`.
+   - `NQ_DIVERGENCE_GRAPH`: Normalize momentum `M` vs `CVD Norm` normal/gizli diverjans (`GİZLİ AL %XX`, `DİP AL %XX`, `TEPE SAT %XX`).
+   - `NQ_PRESSURE_RADAR`: Funding (bps) + Premium% + OI Delta Log (kalabalıklaşma Z-skoru `crowdingZ ±1.3`).
+   - `NQ_IMPULSE_COMPRESSION`: Kompozit Sıkışma-İmpuls skoru (`-65 / -35 / 0 / +35 / +65`) + `VolAccel` + `SIKIŞMA` / `PATLAMA AL` / `KIRILIM SAT`.
+   - `NQ_PROBABILITY_COMPASS`: Benzer geçmiş durumlardan hesaplanan ileri kazanma olasılığı `P(NetWin)%` (`50%` ve `60%` eşikleri).
+
+### 6.2 Klasik İndikatör Kombo & `%XX` Güven Motoru Tam Kodu (`computeClassicComboSuite`)
+
+```ts
+const clampPct = (v: number): number => Math.max(52, Math.min(97, Math.round(v)));
+
+export function computeClassicComboSuite(candles: Candle[], preArr?: SeriesArrays, macroScoreRaw = 50): ClassicComboSuite {
+  const n = candles.length;
+  const arr = preArr ?? candlesToArrays(candles);
+  const macroBias = Math.max(-1, Math.min(1, (macroScoreRaw - 50) / 25));
+
+  const rsi = calcRSI(arr.close, 14);
+  const rsiEma = calcEMA(rsi, 9);
+  const rsiBb = calcBollinger(rsi, 20, 1.8);
+  const stoch = calcStochRSI(arr.close, 14, 14, 3, 3);
+  const macd = calcMACD(arr.close, 12, 26, 9);
+  const ema21 = calcEMA(arr.close, 21), ema50 = calcEMA(arr.close, 50);
+  const rvol = calcRVOL(arr.volume, 20), volSma20 = calcSMA(arr.volume, 20);
+  const cmf = calcCMF(arr.high, arr.low, arr.close, arr.volume, 20);
+  const mfi = calcMFI(arr.high, arr.low, arr.close, arr.volume, 14);
+  const { delta: cvdDelta, cvd } = calcCVD(arr.volume, arr.takerBuy);
+  const cvdEma = calcEMA(cvd, 20);
+  const wt = calcWaveTrend(arr.high, arr.low, arr.close, 10, 21);
+  const sqz = calcSqueezeMomentum(arr.high, arr.low, arr.close, 20);
+  const adxRes = calcADX(arr.high, arr.low, arr.close, 14);
+  const chop = calcChoppiness(arr.high, arr.low, arr.close, 14);
+
+  let prevPivotLowIdx = -1, prevPivotHighIdx = -1;
+  let lastRsiSig = -99, lastStochSig = -99, lastMacdSig = -99, lastCvdSig = -99;
+  let lastWtSig = -99, lastSqzSig = -99, lastVolSig = -99, lastMrSig = -99;
+  const rsiMarkers: SubPanelComboMarker[] = [], stochMarkers: SubPanelComboMarker[] = [],
+        macdMarkers: SubPanelComboMarker[] = [], cvdMarkers: SubPanelComboMarker[] = [],
+        wtMarkers: SubPanelComboMarker[] = [], sqzMarkers: SubPanelComboMarker[] = [],
+        volMarkers: SubPanelComboMarker[] = [], mrMarkers: SubPanelComboMarker[] = [];
+
+  for (let i = 22; i < n; i++) {
+    const c = candles[i];
+    if (!c || c.isClosed === false) continue; // Anti-repaint
+
+    const span = Math.max(arr.high[i] - arr.low[i], 1e-12);
+    const lowerWickRatio = (Math.min(arr.open[i], arr.close[i]) - arr.low[i]) / span;
+    const upperWickRatio = (arr.high[i] - Math.max(arr.open[i], arr.close[i])) / span;
+    const isBullCandle = arr.close[i] >= arr.open[i];
+    const takerRatio = arr.volume[i] > 1e-12 ? arr.takerBuy[i] / arr.volume[i] : 0.5;
+    const trendBull = ema21[i] >= ema50[i];
+    const macdRising = macd.hist[i] > macd.hist[i - 1], macdFalling = macd.hist[i] < macd.hist[i - 1];
+    const stochBullTurn = stoch.k[i] > stoch.k[i - 1] && (stoch.k[i] >= stoch.d[i] || stoch.k[i] <= 30);
+    const stochBearTurn = stoch.k[i] < stoch.k[i - 1] && (stoch.k[i] <= stoch.d[i] || stoch.k[i] >= 70);
+
+    // Nedensel 3-bar onaylı RSI diverjans kontrolü (pivot p = i - 2)
+    let bullDiv = false, bearDiv = false;
+    const p = i - 2;
+    if (p >= 6) {
+      const isPivLow = arr.low[p] <= arr.low[p - 1] && arr.low[p] <= arr.low[p - 2] && arr.low[p] <= arr.low[p + 1] && arr.low[p] <= arr.low[p + 2];
+      const isPivHigh = arr.high[p] >= arr.high[p - 1] && arr.high[p] >= arr.high[p - 2] && arr.high[p] >= arr.high[p + 1] && arr.high[p] >= arr.high[p + 2];
+      if (isPivLow) {
+        if (prevPivotLowIdx >= 0 && p - prevPivotLowIdx >= 5 && p - prevPivotLowIdx <= 36 && arr.low[p] < arr.low[prevPivotLowIdx] && rsi[p] > rsi[prevPivotLowIdx] + 2.2 && rsi[i] <= 46) bullDiv = true;
+        prevPivotLowIdx = p;
+      }
+      if (isPivHigh) {
+        if (prevPivotHighIdx >= 0 && p - prevPivotHighIdx >= 5 && p - prevPivotHighIdx <= 36 && arr.high[p] > arr.high[prevPivotHighIdx] && rsi[p] < rsi[prevPivotHighIdx] - 2.2 && rsi[i] >= 54) bearDiv = true;
+        prevPivotHighIdx = p;
+      }
+    }
+
+    // 1) RSI PRO COMBO (RSI14 + EMA9 + BB20 + Div + Stoch + MACD + Macro)
+    if (i - lastRsiSig >= 6) {
+      const crossUpEma = rsi[i - 1] <= rsiEma[i - 1] && rsi[i] > rsiEma[i];
+      const crossDnEma = rsi[i - 1] >= rsiEma[i - 1] && rsi[i] < rsiEma[i];
+      const bbOversold = rsi[i] <= rsiBb.lower[i] + 1.8 || rsi[i - 1] <= rsiBb.lower[i - 1];
+      const bbOverbought = rsi[i] >= rsiBb.upper[i] - 1.8 || rsi[i - 1] >= rsiBb.upper[i - 1];
+      if ((bullDiv || (crossUpEma && (rsi[i] <= 38 || bbOversold))) && (macdRising || stochBullTurn || rvol[i] >= 1.05 || lowerWickRatio >= 0.35)) {
+        const strengthPct = clampPct(58 + (bullDiv ? 12 : 0) + (bbOversold ? 7 : 0) + (rsi[i] <= 30 ? 8 : 4) + (macdRising ? 5 : 0) + (stochBullTurn ? 4 : 0) + (rvol[i] >= 1.15 ? 4 : 0) + (macroBias > 0.15 ? 3 : 0));
+        rsiMarkers.push({ time: c.time, position: 'belowBar', color: '#10b981', shape: 'arrowUp', text: `DİP AL %${strengthPct}`, action: 'DİP AL', strengthPct, barIndex: i });
+        lastRsiSig = i;
+      } else if ((bearDiv || (crossDnEma && (rsi[i] >= 62 || bbOverbought))) && (macdFalling || stochBearTurn || rvol[i] >= 1.05 || upperWickRatio >= 0.35)) {
+        const strengthPct = clampPct(58 + (bearDiv ? 12 : 0) + (bbOverbought ? 7 : 0) + (rsi[i] >= 70 ? 8 : 4) + (macdFalling ? 5 : 0) + (stochBearTurn ? 4 : 0) + (rvol[i] >= 1.15 ? 4 : 0) + (macroBias < -0.15 ? 3 : 0));
+        rsiMarkers.push({ time: c.time, position: 'aboveBar', color: '#f43f5e', shape: 'arrowDown', text: `TEPE SAT %${strengthPct}`, action: 'TEPE SAT', strengthPct, barIndex: i });
+        lastRsiSig = i;
+      } else if (rsi[i - 1] <= 50 && rsi[i] > 50 && rsi[i] > rsiEma[i] && trendBull && macd.hist[i] > 0) {
+        const strengthPct = clampPct(66 + (cmf[i] > 0 ? 6 : 0) + (rvol[i] >= 1.1 ? 6 : 0) + (stoch.k[i] > stoch.d[i] ? 5 : 0));
+        rsiMarkers.push({ time: c.time, position: 'belowBar', color: '#22c55e', shape: 'arrowUp', text: `AL %${strengthPct}`, action: 'AL', strengthPct, barIndex: i });
+        lastRsiSig = i;
+      } else if (rsi[i - 1] >= 50 && rsi[i] < 50 && rsi[i] < rsiEma[i] && !trendBull && macd.hist[i] < 0) {
+        const strengthPct = clampPct(66 + (cmf[i] < 0 ? 6 : 0) + (rvol[i] >= 1.1 ? 6 : 0) + (stoch.k[i] < stoch.d[i] ? 5 : 0));
+        rsiMarkers.push({ time: c.time, position: 'aboveBar', color: '#ef4444', shape: 'arrowDown', text: `SAT %${strengthPct}`, action: 'SAT', strengthPct, barIndex: i });
+        lastRsiSig = i;
+      }
+    }
+
+    // 2) STOCHRSI (K/D Cross + RSI + MACD Slope + Trend + RVOL)
+    if (i - lastStochSig >= 6) {
+      const kUp = stoch.k[i - 1] <= stoch.d[i - 1] && stoch.k[i] > stoch.d[i];
+      const kDn = stoch.k[i - 1] >= stoch.d[i - 1] && stoch.k[i] < stoch.d[i];
+      if (kUp && stoch.k[i - 1] <= 24 && rsi[i] <= 48 && (macdRising || isBullCandle || lowerWickRatio >= 0.35)) {
+        const strengthPct = clampPct(64 + (stoch.k[i - 1] <= 12 ? 9 : 4) + (rsi[i] <= 35 ? 8 : 3) + (macdRising ? 6 : 0) + (cmf[i] > 0 ? 5 : 0));
+        stochMarkers.push({ time: c.time, position: 'belowBar', color: '#10b981', shape: 'arrowUp', text: `DİP AL %${strengthPct}`, action: 'DİP AL', strengthPct, barIndex: i });
+        lastStochSig = i;
+      } else if (kDn && stoch.k[i - 1] >= 76 && rsi[i] >= 52 && (macdFalling || !isBullCandle || upperWickRatio >= 0.35)) {
+        const strengthPct = clampPct(64 + (stoch.k[i - 1] >= 88 ? 9 : 4) + (rsi[i] >= 65 ? 8 : 3) + (macdFalling ? 6 : 0) + (cmf[i] < 0 ? 5 : 0));
+        stochMarkers.push({ time: c.time, position: 'aboveBar', color: '#f43f5e', shape: 'arrowDown', text: `TEPE SAT %${strengthPct}`, action: 'TEPE SAT', strengthPct, barIndex: i });
+        lastStochSig = i;
+      }
+    }
+
+    // 3) MACD (Signal/Zero Cross + RSI + CMF + WT1)
+    if (i - lastMacdSig >= 6) {
+      const mUp = macd.macd[i - 1] <= macd.signal[i - 1] && macd.macd[i] > macd.signal[i];
+      const mDn = macd.macd[i - 1] >= macd.signal[i - 1] && macd.macd[i] < macd.signal[i];
+      if (mUp && macd.macd[i] < 0 && rsi[i] <= 48 && (cmf[i] > -0.12 || takerRatio >= 0.51)) {
+        const strengthPct = clampPct(65 + (rsi[i] <= 36 ? 9 : 4) + (cmf[i] > 0.04 ? 7 : 0) + (rvol[i] >= 1.15 ? 6 : 0) + (wt.wt1[i] <= -30 ? 5 : 0));
+        macdMarkers.push({ time: c.time, position: 'belowBar', color: '#10b981', shape: 'arrowUp', text: `DİP AL %${strengthPct}`, action: 'DİP AL', strengthPct, barIndex: i });
+        lastMacdSig = i;
+      } else if (mDn && macd.macd[i] > 0 && rsi[i] >= 52 && (cmf[i] < 0.12 || takerRatio <= 0.49)) {
+        const strengthPct = clampPct(65 + (rsi[i] >= 64 ? 9 : 4) + (cmf[i] < -0.04 ? 7 : 0) + (rvol[i] >= 1.15 ? 6 : 0) + (wt.wt1[i] >= 30 ? 5 : 0));
+        macdMarkers.push({ time: c.time, position: 'aboveBar', color: '#f43f5e', shape: 'arrowDown', text: `TEPE SAT %${strengthPct}`, action: 'TEPE SAT', strengthPct, barIndex: i });
+        lastMacdSig = i;
+      }
+    }
+
+    // 4) OBV/CVD, 5) WAVETREND, 6) SQUEEZE, 7) VOLUME, 8) MARKET_REGIME aynı cooldown=5..7 ve %52..%97 clampPct() mantığıyla marker üretir.
+  }
+
+  // Son 5 kapalı mumda taze sinyal yoksa anlık göstergelerden canlı yön + %XX fallback hesaplanır.
+  return { RSI, STOCHRSI, MACD, OBV_CVD, WAVETREND, SQUEEZE, VOLUME, MARKET_REGIME, NQ_PRESSURE_RADAR };
+}
+```
+
+### 6.3 Alt Panel Üstü Canlı Yön & `%XX` Karar Rozeti (`resolveSubPanelLiveVerdict`)
+
+Herhangi bir alt indikatör paneli seçildiğinde (klasik, pro veya NQ-Suite), panelin üst şeridinde canlı karar (`AL`, `SAT`, `DİP AL`, `TEPE SAT`, `BİRİKİM AL`, `DAĞITIM SAT`, `SIKIŞMA`, `PATLAMA AL`, `KIRILIM SAT`, `NÖTR`), renk tonu (`BULL=#10b981`, `BEAR=#f43f5e`, `WARN=#f59e0b`, `NEUTRAL=#94a3b8`), **yüzdesel güven puanı (`%52..%97`)** ve son sinyalin kaç mum önce oluştuğu (`(Xm)`) gösterilir:
+
+```ts
+export function resolveSubPanelLiveVerdict(panel: SubPanelType | null, classic: ClassicComboSuite | null, overlays, assessment): SubPanelLiveVerdict | null {
+  if (!panel) return null;
+  if (classic && panel in classic && panel !== 'NQ_PRESSURE_RADAR') {
+    const res = classic[panel as keyof ClassicComboSuite];
+    const lastM = res.markers[res.markers.length - 1] ?? null;
+    return {
+      verdict: res.latestAction,
+      tone: res.latestTone,
+      strengthPct: res.latestStrengthPct,
+      detail: res.latestDetail,
+      lastSignalText: lastM && res.barsAgo !== null ? `${lastM.action} %${lastM.strengthPct} (${res.barsAgo}m)` : null,
+    };
+  }
+  // NQ_REVERSAL_MATRIX (bottomScore/topScore >= 60 -> DİP AL/TEPE SAT %XX)
+  // NQ_FLOW_PULSE (flowScore >= ±55 DİP AL/TEPE SAT, ±22 AL/SAT %XX)
+  // NQ_MOMENTUM_VECTOR (m*100 <= -45 DİP AL, >= 45 TEPE SAT %XX)
+  // NQ_DIVERGENCE_GRAPH (BULL/BEAR diverjans + lagBars %XX)
+  // NQ_IMPULSE_COMPRESSION (SIKIŞMA / PATLAMA AL / KIRILIM SAT %XX)
+  // NQ_PROBABILITY_COMPASS (currentPNetWin * 100 %XX)
+  // STC / QQE_MOD / COMPOSITE_REVERSAL / TDI_PRO / EARLY_PULSE / SMART_FLOW / QUANTUM_TREND / BUB3
+}
+```
+
+### 6.4 Grafik Alt Panel Serilerine Marker Basımı (`updateSubSeries`)
+
+```ts
+// Örnek: RSI, NQ_REVERSAL_MATRIX, NQ_FLOW_PULSE, TDI_PRO vb. serilere AL/SAT/TEPE/DİP marker ekleme
+if (panelType === 'RSI') {
+  const rsiCombo = computedOverlays.classicCombo?.RSI;
+  if (rsiCombo?.rsiBbUpper) (aux2 as ISeriesApi<'Line'>)?.setData(toLineData(rsiCombo.rsiBbUpper));
+  if (rsiCombo?.rsiBbLower) aux3?.setData(toLineData(rsiCombo.rsiBbLower));
+  (primary as ISeriesApi<'Line'>).setData(toLineData(computedOverlays.rsi));
+  (aux1 as ISeriesApi<'Line'>)?.setData(toLineData(computedOverlays.rsiSignal));
+  primary.setMarkers(sanitizeMarkers(rsiCombo?.markers ?? []));
+}
+
+if (panelType === 'NQ_REVERSAL_MATRIX') {
+  const rm = computedOverlays.nqSuite.reversalMatrix.series;
+  hist?.setData(sanitizeHistData(rm.map((p) => ({
+    time: p.time as Time, value: p.netBias,
+    color: p.netBias >= 0 ? 'rgba(16,185,129,0.52)' : 'rgba(244,63,94,0.52)',
+  }))));
+  (aux1 as ISeriesApi<'Line'>)?.setData(sanitizeLineData(rm.map((p) => ({ time: p.time as Time, value: p.topScore }))));
+  (primary as ISeriesApi<'Line'>).setData(sanitizeLineData(rm.map((p) => ({ time: p.time as Time, value: p.bottomScore }))));
+  primary.setMarkers(sanitizeMarkers(rmMarkersWithPct)); // `DİP AL %XX` / `TEPE SAT %XX`
+}
+```
